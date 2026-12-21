@@ -4,9 +4,7 @@ name: pr-gate
 # to the default branch, waits for all other workflows on the commit and fails
 # if one of them fails. Repositories need no copy of this file.
 #
-# It has to be re-run after a failed workflow was re-run.
-#
-# Based on https://github.com/openmcp-project/.github/blob/0a2fdf57a0bd214356529c4da46baf385d4360e4/.github/workflows/pr-gate.yml
+# It has to be re-run after a failed workflow was re-run or if it times out.
 
 on:
   # Event filters such as `types`, `branches` and `paths` have no effect in the
@@ -24,53 +22,18 @@ concurrency:
 jobs:
   pr-gate:
     runs-on: ubuntu-26.04-arm
-    timeout-minutes: 60
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-      SHA: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha }}
-      SELF_WORKFLOW: ${{ github.workflow }}
+    timeout-minutes: 30
     steps:
-      # must be inlined so the .github repo doesn't need to be checked out.
+      - name: Checkout pr-gate script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: open-component-model/.github
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
       - name: Wait for all workflows to succeed or the first to fail
-        run: |
-          set -euo pipefail
-
-          # Latest run per workflow on the commit as a stream of {name, bucket}.
-          runs() {
-              gh run list --commit "$SHA" --limit 100 --json name,status,conclusion,createdAt,databaseId \
-                  --jq '
-                      group_by(.name)
-                      | map(max_by([.createdAt, .databaseId]))
-                      | .[]
-                      | select(.name != env.SELF_WORKFLOW)
-                      | {
-                          name,
-                          bucket: (
-                              if .status != "completed" then "pending"
-                              elif .conclusion == "success" or .conclusion == "skipped" or .conclusion == "neutral" then "pass"
-                              else "fail"
-                              end
-                          )
-                      }'
-          }
-
-          sleep 30 # let workflows register their runs first
-
-          while true; do
-              runs="$(runs)"
-              if jq -e 'select(.bucket == "fail")' <<< "$runs" > /dev/null; then
-                  echo Failed workflows:
-                  jq -r 'select(.bucket == "fail") | "  \(.name)"' <<< "$runs"
-                  exit 1
-              fi
-              if jq -e 'select(.bucket == "pending")' <<< "$runs" > /dev/null; then
-                  echo Waiting for:
-                  jq -r 'select(.bucket == "pending") | "  \(.name)"' <<< "$runs"
-                  sleep 5
-                  continue
-              fi
-              break
-          done
-
-          echo All workflows passed
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { default: prGate } = await import('${{ github.workspace }}/.github/scripts/pr-gate.mjs');
+            await prGate({ github, context, core });
