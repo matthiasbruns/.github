@@ -25,8 +25,7 @@ jobs:
     timeout-minutes: 30
     steps:
       # Must be inlined so the .github repo doesn't need to be checked out on
-      # every PR across the organization. Unit-tested directly by
-      # .github/scripts/pr-gate.test.mjs.
+      # every PR across the organization.
       - name: Wait for all workflows to succeed or the first to fail
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
