@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - '.github/scripts/**'
+      - '.github/workflows/pr-gate.yml'
       - '.github/workflows/test-scripts.yml'
   push:
     branches:
       - main
     paths:
       - '.github/scripts/**'
+      - '.github/workflows/pr-gate.yml'
       - '.github/workflows/test-scripts.yml'
 
 concurrency:
@@ -26,7 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            .github/workflows/pr-gate.yml
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

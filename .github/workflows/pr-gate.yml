@@ -24,17 +24,87 @@ jobs:
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     steps:
-      - name: Checkout pr-gate script
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: open-component-model/.github
-          ref: main
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-
+      # Must be inlined so the .github repo doesn't need to be checked out on
+      # every PR across the organization. Unit-tested directly by
+      # .github/scripts/pr-gate.test.mjs.
       - name: Wait for all workflows to succeed or the first to fail
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
-            const { default: prGate } = await import('${{ github.workspace }}/.github/scripts/pr-gate.mjs');
-            await prGate({ github, context, core });
+            const PASS = new Set(["success", "skipped", "neutral"]);
+            const INITIAL_DELAY_MS = 30_000; // let sibling workflows register their runs first
+            const INITIAL_WAIT_MS = 15_000;
+            const MAX_WAIT_MS = 60_000;
+            const MAX_POLLS = 30;            // ~28.5 min cap; re-run pr-gate if it times out
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            const sha = context.payload.merge_group?.head_sha || context.payload.pull_request?.head?.sha;
+            if (!sha) {
+              core.setFailed("Could not determine head SHA from event payload.");
+              return;
+            }
+
+            // Keep only the latest run per workflow (by created_at, then numeric id),
+            // ignoring this gate workflow itself.
+            function classifyRuns(runs) {
+              const latest = new Map();
+              for (const r of runs) {
+                if (!r.name || r.name === context.workflow) continue;
+                const prev = latest.get(r.name);
+                if (!prev || r.created_at > prev.created_at || (r.created_at === prev.created_at && r.id > prev.id)) {
+                  latest.set(r.name, r);
+                }
+              }
+              const pending = [], failed = [];
+              for (const [name, r] of latest) {
+                if (r.status !== "completed") pending.push(name);
+                else if (!PASS.has(r.conclusion)) failed.push(name);
+              }
+              return { pending: pending.sort(), failed: failed.sort() };
+            }
+
+            await sleep(INITIAL_DELAY_MS);
+
+            let etag = "";
+            let waitMs = INITIAL_WAIT_MS;
+
+            for (let poll = 1; poll <= MAX_POLLS; poll++) {
+              try {
+                // Query /actions/runs directly (1 request instead of `gh run list`'s 3)
+                // and send If-None-Match so unchanged polls return 304 (0 rate-limit cost).
+                const res = await github.request("GET /repos/{owner}/{repo}/actions/runs", {
+                  ...context.repo,
+                  head_sha: sha,
+                  per_page: 100,
+                  headers: etag ? { "if-none-match": etag } : {},
+                });
+                etag = res.headers?.etag || etag;
+
+                const { pending, failed } = classifyRuns(res.data.workflow_runs ?? []);
+                if (failed.length) {
+                  core.setFailed(`Failed workflows:\n  ${failed.join("\n  ")}`);
+                  return;
+                }
+                if (!pending.length) {
+                  core.info("All workflows passed");
+                  return;
+                }
+                core.info(`Poll ${poll}/${MAX_POLLS}: waiting ${waitMs / 1000}s for ${pending.join(", ")}`);
+              } catch (err) {
+                if (err?.status === 304) {
+                  core.info(`Poll ${poll}/${MAX_POLLS}: unchanged (304), waiting ${waitMs / 1000}s`);
+                } else {
+                  // Fail fast on 403/429 rate limits or unexpected API errors.
+                  core.setFailed(`GitHub API error (${err?.status ?? "unknown"}): ${err?.message ?? err}`);
+                  return;
+                }
+              }
+
+              if (poll < MAX_POLLS) {
+                await sleep(waitMs);
+                waitMs = Math.min(waitMs * 2, MAX_WAIT_MS); // exponential backoff: 15s -> 30s -> 60s
+              }
+            }
+
+            core.setFailed(`Timed out after ${MAX_POLLS} polls; re-run pr-gate once pending workflows finish.`);
